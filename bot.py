@@ -102,7 +102,7 @@ FIRST_DISCOUNT = int(os.getenv("FIRST_ORDER_DISCOUNT", "10"))
 
 WORDS_PER_PAGE = 280  # A4, 14 shrift, 1.5 interval
 CHARS_PER_PAGE = 1800
-DB_PATH = Path(__file__).with_name("bot.db")
+DB_PATH = Path(os.getenv("DB_PATH") or Path(__file__).with_name("bot.db"))  # Render disk: DB_PATH=/data/bot.db
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("bot")
@@ -2056,7 +2056,27 @@ async def wait_for_network():
             await asyncio.sleep(10)
 
 
+async def start_health_server():
+    """Render Web Service port ochiq bo'lishini talab qiladi (PORT berilganda ishga tushadi)."""
+    port = os.getenv("PORT")
+    if not port:
+        return None
+
+    async def handle(reader, writer):
+        try:
+            await reader.read(1024)
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            await writer.drain()
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(handle, "0.0.0.0", int(port))
+    log.info("Health server %s portda", port)
+    return server
+
+
 async def main():
+    await start_health_server()
     init_db()
     with db() as c:  # bot o'chib qolganda yarim qolgan buyurtmalar
         n = c.execute("UPDATE orders SET status='failed', error='Bot qayta ishga tushdi, ish yarim qolgan', "
