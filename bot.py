@@ -2069,6 +2069,7 @@ async def main():
     dp_admin.include_router(admin_router)
     ai_names = ", ".join(available_providers()) or "YO'Q (kalitlarni tekshiring)"
     log.info("Botlar ishga tushdi. AI: %s (%s)", ai_names, AI_MODE)
+    log.info("ADMIN_IDS = %s", ADMIN_IDS)
     try:
         await to_admins("send_message", f"✅ Bot ishga tushdi.\nAI: {ai_names} ({AI_MODE})\n/ai bilan tekshirib ko'ring.")
     except Exception:
