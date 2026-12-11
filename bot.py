@@ -65,7 +65,12 @@ except ImportError:
 
 CLIENT_TOKEN = os.environ["CLIENT_BOT_TOKEN"]
 ADMIN_TOKEN = os.environ["ADMIN_BOT_TOKEN"]
-ADMIN_ID = int(os.environ["ADMIN_ID"])
+# Ikkita admin akkaunt: ADMIN_IDS=111111,222222 (vergul bilan). Eski ADMIN_ID ham ishlaydi.
+_raw_ids = os.environ.get("ADMIN_IDS") or os.environ.get("ADMIN_ID", "")
+ADMIN_IDS = [int(x) for x in re.split(r"[,\s;]+", _raw_ids) if x.strip().lstrip("-").isdigit()]
+if not ADMIN_IDS:
+    raise SystemExit("ADMIN_IDS (yoki ADMIN_ID) berilmagan! Masalan: ADMIN_IDS=123456789,987654321")
+ADMIN_ID = ADMIN_IDS[0]  # asosiy admin
 CARD_NUMBER = os.getenv("CARD_NUMBER", "")
 CARD_OWNER = os.getenv("CARD_OWNER", "")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
@@ -104,6 +109,23 @@ log = logging.getLogger("bot")
 
 client_bot = Bot(CLIENT_TOKEN)
 admin_bot = Bot(ADMIN_TOKEN)
+
+# order_id -> [(chat_id, message_id), ...]: chek xabarlari (bittasi tasdiqlasa, ikkinchisidan tugmalar olib tashlanadi)
+CHECK_MSGS: dict[int, list[tuple[int, int]]] = {}
+
+
+async def to_admins(method: str, *args, **kwargs) -> list:
+    """Xabarni BARCHA adminlarga yuboradi. Kamida bittasiga yetsa muvaffaqiyatli hisoblanadi."""
+    sent, last_err = [], None
+    for aid in ADMIN_IDS:
+        try:
+            sent.append(await getattr(admin_bot, method)(aid, *args, **kwargs))
+        except Exception as e:
+            last_err = e
+            log.warning("Admin %s ga yuborilmadi (%s): %s", aid, method, str(e)[:100])
+    if not sent and last_err:
+        raise last_err
+    return sent
 
 # ---------------------------------------------------------------- XIZMATLAR VA NARXLAR
 # kind: pptx | doc | rewrite | translate | format | manual
@@ -1371,8 +1393,8 @@ async def send_materials_to_admin(order_id: int, d: dict):
     if prof:
         head += "\nTITUL UCHUN MA'LUMOT:\n" + profile_text(prof) + "\n"
     texts = [m["v"] for m in d.get("materials", []) if m["t"] == "text"]
-    await admin_bot.send_message(
-        ADMIN_ID, head + "\nMateriallar:\n" + ("\n\n".join(texts)[:3000] or "(faqat fayllar)")
+    await to_admins(
+        "send_message", head + "\nMateriallar:\n" + ("\n\n".join(texts)[:3000] or "(faqat fayllar)")
     )
     for m in d.get("materials", []):
         if m["t"] == "text":
@@ -1380,11 +1402,11 @@ async def send_materials_to_admin(order_id: int, d: dict):
         buf = await client_bot.download(m["id"])
         f = BufferedInputFile(buf.read(), filename=m.get("name", "fayl.jpg"))
         if m["t"] == "photo":
-            await admin_bot.send_photo(ADMIN_ID, f)
+            await to_admins("send_photo", f)
         else:
-            await admin_bot.send_document(ADMIN_ID, f)
-    await admin_bot.send_message(
-        ADMIN_ID,
+            await to_admins("send_document", f)
+    await to_admins(
+        "send_message",
         f"Tayyor bo'lgach faylni shu botga yuboring, izohiga #{order_id} deb yozing. "
         "Fayl mijozga avtomatik ketadi.",
     )
@@ -1418,7 +1440,7 @@ async def run_order(order_id: int):
             os.remove(d["src_path"])
         with db() as c:
             c.execute("UPDATE orders SET status='done' WHERE id=?", (order_id,))
-        await admin_bot.send_message(ADMIN_ID, f"✅ Buyurtma #{order_id} yuborildi.")
+        await to_admins("send_message", f"✅ Buyurtma #{order_id} yuborildi.")
     except Exception as e:
         log.exception("Buyurtma #%s xato", order_id)
         with db() as c:
@@ -1449,8 +1471,8 @@ async def notify_failure(order_id: int) -> bool:
         o = c.execute("SELECT * FROM orders WHERE id=?", (order_id,)).fetchone()
     ok_c = await _try_send(order_id, "c", lambda: client_bot.send_message(
         o["user_id"], f"{TECH_FAIL}\n\nMurojaat uchun: {ADMIN_LINK}", parse_mode="HTML", link_preview_options=NOPREV))
-    ok_a = await _try_send(order_id, "a", lambda: admin_bot.send_message(
-        ADMIN_ID, f"❌ Buyurtma #{order_id} xato berdi: {o['error'] or '—'}\nMijoz: {o['user_id']}\n"
+    ok_a = await _try_send(order_id, "a", lambda: to_admins(
+        "send_message", f"❌ Buyurtma #{order_id} xato berdi: {o['error'] or '—'}\nMijoz: {o['user_id']}\n"
                   f"Qayta boshlash: /qayta {order_id}"))
     if ok_c and ok_a:
         with db() as c:
@@ -1791,10 +1813,11 @@ async def c_screenshot(m: Message):
             f"{summary(o, d)}\nKutilgan summa: {fmt(o['amount'])} so'm\n\n"
             "Avval karta ilovangizda pul tushganini tekshiring!"
         )
-        await admin_bot.send_photo(
-            ADMIN_ID, BufferedInputFile(buf.read(), filename=f"chek_{o['id']}.jpg"),
+        sent = await to_admins(
+            "send_photo", BufferedInputFile(buf.read(), filename=f"chek_{o['id']}.jpg"),
             caption=caption[:1000], reply_markup=kb,
         )
+        CHECK_MSGS[o["id"]] = [(x.chat.id, x.message_id) for x in sent]
     except Exception as e:  # aloqa uzilgan: buyurtma "kutilmoqda"da qotib qolmasin
         log.warning("Chek adminga yuborilmadi (buyurtma #%s): %s", o["id"], str(e)[:100])
         with db() as c:
@@ -1812,8 +1835,8 @@ async def c_other(m: Message):
 
 # ---------------------------------------------------------------- ADMIN BOTI
 admin_router = Router()
-admin_router.message.filter(F.from_user.id == ADMIN_ID)
-admin_router.callback_query.filter(F.from_user.id == ADMIN_ID)
+admin_router.message.filter(F.from_user.id.in_(ADMIN_IDS))
+admin_router.callback_query.filter(F.from_user.id.in_(ADMIN_IDS))
 
 
 @admin_router.message(CommandStart())
@@ -1905,8 +1928,8 @@ async def broadcast(text: str, photo_id: str | None):
         if await _send_one(uid, text, photo):
             sent += 1
         await asyncio.sleep(0.06)  # Telegram limiti: sekundiga ~30 ta xabar
-    await admin_bot.send_message(
-        ADMIN_ID, f"📢 E'lon tugadi.\n✅ Yetib bordi: {sent}\n❌ Yetmadi (botni bloklagan va h.k.): {len(users) - sent}"
+    await to_admins(
+        "send_message", f"📢 E'lon tugadi.\n✅ Yetib bordi: {sent}\n❌ Yetmadi (botni bloklagan va h.k.): {len(users) - sent}"
     )
 
 
@@ -1978,13 +2001,25 @@ async def a_deliver(m: Message):
     await m.answer(f"✅ Buyurtma #{order_id} mijozga yuborildi.")
 
 
+async def mark_check(order_id: int, cb: CallbackQuery, label: str):
+    """Chek xabarini ikkala adminda ham yangilaydi (kim hal qilgani ko'rinadi)."""
+    who = cb.from_user.full_name or str(cb.from_user.id)
+    text = (cb.message.caption or "")[:880] + f"\n\n{label} ({who})"
+    targets = CHECK_MSGS.pop(order_id, [(cb.message.chat.id, cb.message.message_id)])
+    for chat_id, msg_id in targets:
+        try:
+            await admin_bot.edit_message_caption(chat_id=chat_id, message_id=msg_id, caption=text, reply_markup=None)
+        except Exception as e:
+            log.warning("Chek xabari yangilanmadi (%s): %s", chat_id, str(e)[:80])
+
+
 @admin_router.callback_query(F.data.startswith("ok:"))
 async def a_ok(cb: CallbackQuery):
     order_id = int(cb.data.split(":")[1])
     done = await confirm_payment(order_id)
     await cb.answer("Tasdiqlandi" if done else "Bu buyurtma allaqachon ko'rib chiqilgan", show_alert=not done)
     if done:
-        await cb.message.edit_caption(caption=(cb.message.caption or "")[:900] + "\n\n✅ TASDIQLANDI", reply_markup=None)
+        await mark_check(order_id, cb, "✅ TASDIQLANDI")
 
 
 @admin_router.callback_query(F.data.startswith("no:"))
@@ -2002,7 +2037,7 @@ async def a_no(cb: CallbackQuery):
         parse_mode="HTML", link_preview_options=NOPREV,
     )
     await cb.answer("Rad etildi")
-    await cb.message.edit_caption(caption=(cb.message.caption or "")[:900] + "\n\n❌ RAD ETILDI", reply_markup=None)
+    await mark_check(order_id, cb, "❌ RAD ETILDI")
 
 
 # ---------------------------------------------------------------- ISHGA TUSHIRISH
@@ -2035,7 +2070,7 @@ async def main():
     ai_names = ", ".join(available_providers()) or "YO'Q (kalitlarni tekshiring)"
     log.info("Botlar ishga tushdi. AI: %s (%s)", ai_names, AI_MODE)
     try:
-        await admin_bot.send_message(ADMIN_ID, f"✅ Bot ishga tushdi.\nAI: {ai_names} ({AI_MODE})\n/ai bilan tekshirib ko'ring.")
+        await to_admins("send_message", f"✅ Bot ishga tushdi.\nAI: {ai_names} ({AI_MODE})\n/ai bilan tekshirib ko'ring.")
     except Exception:
         pass  # admin botga hali /start bosilmagan bo'lishi mumkin
     bg = asyncio.create_task(retry_notifications())
